@@ -199,6 +199,11 @@ function newestDeletions(lists, key) {
   }
   return map;
 }
+/** This device's own deletion marks as {items: urlKey -> time, folders: id -> time}. */
+export const deletionMarks = () => ({
+  items: newestDeletions([tombstones()], 'urlKey'),
+  folders: newestDeletions([folderTombstones()], 'id'),
+});
 function mergeItem(current, incoming) {
   const remoteNewer = itemTime(incoming) > itemTime(current);
   // `id` stays the local key always: the articles store is keyed by it.

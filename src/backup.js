@@ -5,7 +5,7 @@
 import * as store from './store.js';
 import { normalizeUrlKey, normalizeTags, hostFromUrl } from './url.js';
 import { download, localDay } from './ui.js';
-import { annotationTime, itemTime, unmarkDeleted, unmarkFoldersDeleted } from './sync.js';
+import { annotationTime, deletionMarks, itemTime, unmarkDeleted, unmarkFoldersDeleted } from './sync.js';
 import { exportSessionLedger, replaceSessionLedger, validateSessionLedger } from './journal.js';
 export async function buildBackup() {
   const [folders, items, annotations] = await Promise.all([
@@ -106,11 +106,15 @@ export async function restoreBackup(file, mode = 'merge') {
     : await Promise.all(['folders', 'items', 'annotations'].map((name) => store.all(name)));
   const folders = [...existingFolders], items = [...existingItems], annotations = [...existingAnnotations];
   const folderMap = new Map();
+  // Restored rows must be later than any deletion, also one that was stamped
+  // ahead of this clock, so that sync does not remove them again.
+  const marks = deletionMarks(), now = Date.now();
+  const after = (time = 0) => Math.max(now, time + 1);
   for (const f of data.folders) {
     const match = folders.find(
       (e) => e.name.toLocaleLowerCase() === String(f.name).toLocaleLowerCase(),
     );
-    const next = match || { ...f, id: folders.some((e) => e.id === f.id) ? store.makeId('f') : f.id, updatedAt: Date.now() };
+    const next = match || { ...f, id: folders.some((e) => e.id === f.id) ? store.makeId('f') : f.id, updatedAt: after(marks.folders.get(f.id)) };
     if (!match) folders.push(next);
     folderMap.set(f.id, next.id);
   }
@@ -131,8 +135,7 @@ export async function restoreBackup(file, mode = 'merge') {
       tags: normalizeTags(raw.tags || []),
       note: raw.note || '',
       hasArticle: false,
-      // Later than any deletion, so that sync does not remove it again.
-      updatedAt: Date.now(),
+      updatedAt: after(marks.items.get(key)),
     };
     if (existing) items[items.indexOf(existing)] = next;
     else items.push(next);
@@ -140,9 +143,11 @@ export async function restoreBackup(file, mode = 'merge') {
   }
   const liveIds = new Set(items.map((item) => item.id));
   let skipped = 0;
-  for (const a of data.annotations || []) {
-    const itemId = itemMap.get(a.itemId);
+  for (const saved of data.annotations || []) {
+    const itemId = itemMap.get(saved.itemId);
     if (!itemId) { skipped += 1; continue; }
+    // Replace also brings back a highlight that was deleted after the backup.
+    const a = replace && !saved.deletedAt ? { ...saved, updatedAt: now } : saved;
     const index = annotations.findIndex((row) => row.id === a.id), previous = annotations[index];
     if (!previous) annotations.push({ ...a, itemId });
     else if (previous.itemId === itemId || !liveIds.has(previous.itemId))
