@@ -24,7 +24,7 @@
 
 본문 대비는 4.5:1 이상을 유지하세요. 상태(Inbox/Reading/Done)와 하이라이트 5색은 **색만으로 구분하지 않습니다** — 탭 이름표·핀 세로선(`.item-card.pinned:before`)·하이라이트 목록의 색 이름 텍스트가 함께 있어야 접근성 규정(WebApp_House_Style.md 5장)을 지킵니다.
 
-하이라이트 5색 자체는 `src/reader.js`의 `COLORS` 배열과 `reader-host.html`의 `mark[data-color=...]` 규칙 두 곳에 **같은 값**으로 들어 있습니다. 색을 추가/변경할 때는 두 파일을 함께 고치세요.
+하이라이트 5색 자체는 `src/reader.js`의 `COLORS` 배열과 `src/reader-host.css`의 `mark[data-color=...]` 규칙 두 곳에 **같은 값**으로 들어 있습니다. 색을 추가/변경할 때는 두 파일을 함께 고치세요.
 
 ## UI 글씨 크기
 
@@ -50,9 +50,11 @@ const sizes = [6, 8, 10, 12, 14, 17];
 | 대상 | 위치 |
 |---|---|
 | 글꼴·크기·줄간격·폭 슬라이더 UI, 값 저장 | `src/reader.js`의 `readerSettings()` |
-| 실제 본문에 적용되는 CSS (iframe 안) | `reader-host.html`의 `<style>` |
+| 실제 본문에 적용되는 CSS (iframe 안) | `src/reader-host.css` |
 | 본문을 감싸는 바깥 iframe 박스 크기 | `assets/app.css`의 `.reader-frame` |
 | 본문 렌더링·하이라이트칠·스크롤 진행률 전달(부모 ↔ iframe 메시지) | `src/reader-frame.js` |
+
+`src/reader-host.css`나 `src/reader-frame.js`를 한 글자라도 고치면 `index.html`과 `reader-host.html`의 CSP에 있는 `sha256-…` 값도 새로 바꿔야 합니다. `npm test`가 실패하면서 넣어야 할 새 값을 알려 줍니다.
 
 앱 전체 UI 글꼴(Lexend)은 `assets/app.css` 상단 `@font-face`와 `assets/fonts/`의 `.woff2` 파일이 출처입니다. 새 글꼴을 추가하면 `licenses/`에 라이선스 원문을 넣고 `THIRD_PARTY_NOTICES.md`를 갱신하세요.
 
@@ -68,7 +70,7 @@ const sizes = [6, 8, 10, 12, 14, 17];
 `sw.js`의:
 
 ```js
-const CACHE = 'cove-v6';
+const CACHE = 'cove-v1-<빌드>';
 ```
 
-`sw.js`를 고칠 때마다(캐시 목록, 캐시 전략 등) 이 값을 올리세요. 이전 버전을 쓰던 브라우저는 새 서비스 워커가 설치되면서 오래된 캐시를 지우고 새 버전을 받습니다.
+앱 파일을 고쳐 배포할 때마다 `<빌드>`를 새 값으로 바꾸고, `src/version.js`의 `APP_BUILD`와 `tests/ui-contract.test.js`의 값도 똑같이 맞추세요. 이전 버전을 쓰던 브라우저는 새 서비스 워커가 설치되면서 Cove의 오래된 캐시(`cove-`로 시작하는 것만)를 지우고 새 버전을 받습니다.

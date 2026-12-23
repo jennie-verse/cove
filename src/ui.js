@@ -39,6 +39,28 @@ export function icon(name) {
   svg.innerHTML = paths[name] || paths.more;
   return svg;
 }
+/** YYYY-MM-DD of the device's own calendar day (toISOString() gives the UTC day). */
+export function localDay(date = new Date()) {
+  const two = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+}
+// An open dialog covers the page and makes it inert, so messages (and their
+// Undo button) have to live inside the dialog while it is open.
+const toastRegion = () => $($('#modal')?.open ? '#modalToastRegion' : '#toastRegion');
+const moveToasts = (from) => {
+  const to = toastRegion();
+  if (to !== $(from)) to.append(...$(from).children);
+};
+export async function copyText(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(done);
+    return true;
+  } catch {
+    toast('Could not copy. Allow clipboard access and try again.');
+    return false;
+  }
+}
 export function toast(message, { action, timeout = 5000 } = {}) {
   const box = el('div', { class: 'toast' }, [el('span', { text: message })]);
   if (action) {
@@ -52,15 +74,29 @@ export function toast(message, { action, timeout = 5000 } = {}) {
     });
     box.append(b);
   }
-  $('#toastRegion').append(box);
+  toastRegion().append(box);
   setTimeout(() => box.remove(), timeout);
   return box;
 }
-export function openModal(content) {
+/** `onSubmit` runs for the dialog's type="submit" button and for Return in a field. */
+export function openModal(content, { onSubmit } = {}) {
   const modal = $('#modal'),
-    body = $('#modalBody');
-  body.replaceChildren(content);
-  modal.showModal();
+    form = $('#modalForm');
+  // A method="dialog" form closes on submit and would drop what was typed.
+  form.noValidate = true;
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (onSubmit) onSubmit();
+    else $('.modal-actions .primary-btn', form)?.click();
+  };
+  // Return that only confirms a Korean/Japanese composition is not a submit.
+  form.onkeydown = (event) => {
+    if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229)) event.preventDefault();
+  };
+  $('#modalBody').replaceChildren(content);
+  if (!modal.open) modal.showModal();
+  moveToasts('#toastRegion');
+  modal.onclose = () => moveToasts('#modalToastRegion');
   return modal;
 }
 export function closeModal() {

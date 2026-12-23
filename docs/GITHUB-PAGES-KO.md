@@ -5,7 +5,7 @@
 3. `Settings → Pages`에서 `Deploy from a branch`, `main`, `/ (root)`를 선택합니다.
 4. `https://jennie-verse.github.io/cove/`가 열린 뒤 Safari의 `공유(Share) → 홈 화면에 추가(Add to Home Screen)`를 누릅니다.
 
-업데이트가 보이지 않으면 앱을 완전히 종료하고 다시 열거나 Safari 웹사이트 데이터를 새로고침합니다. Service Worker 캐시는 `cove-v18`입니다.
+업데이트가 보이지 않으면 앱을 완전히 종료하고 다시 열거나 Safari 웹사이트 데이터를 새로고침합니다. Service Worker 캐시 이름은 `cove-v1-<빌드>`이고, 빌드 값은 `src/version.js`의 `APP_BUILD`(Settings → About에 표시)와 같습니다.
 
 ## Custom domain에서 Journal(Daybook 연동)이 꺼짐
 

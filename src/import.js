@@ -18,12 +18,13 @@ export async function importHtmlFiles(files) {
         url = canonicalUrl(raw, file.name);
       if (!url) throw new Error('Original URL not found.');
       let item = await store.getByUrlKey(normalizeUrlKey(url));
+      // Before the link is added: a file without an article must not leave one.
+      const article = extractArticle(raw, { fallbackTitle: item?.title });
       if (!item) {
         const added = await addLink({ url, title: '', source: 'import' });
+        if (!added.ok) throw new Error(added.reason);
         item = added.item;
       }
-      const article = extractArticle(raw, { fallbackTitle: item.title });
-      if (!item.title && article.title) item = { ...item, title: article.title };
       await store.put('articles', {
         itemId: item.id,
         html: article.html,
@@ -33,7 +34,11 @@ export async function importHtmlFiles(files) {
         bytes: new Blob([article.html]).size,
         wordCount: article.wordCount,
       });
-      await store.put('items', { ...item, hasArticle: true, updatedAt: Date.now() });
+      await store.patchItem(
+        item.id,
+        (row) => ({ hasArticle: true, title: row.title || article.title }),
+        { touch: !item.title },
+      );
       results.push({ file: file.name, ok: true, itemId: item.id });
     } catch (e) {
       results.push({ file: file.name, ok: false, reason: e.message });

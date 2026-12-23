@@ -47,13 +47,24 @@ export function extractArticle(rawHtml, { fallbackTitle = '' } = {}) {
 }
 export function canonicalUrl(rawHtml, fileName = '') {
   const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
-  const candidate =
-    doc.querySelector('link[rel~=canonical]')?.href ||
-    doc.querySelector('meta[property="og:url"]')?.content ||
-    '';
-  if (/^https?:/i.test(candidate)) return candidate;
-  const fromName = decodeURIComponent(fileName.replace(/\.html?$/i, ''));
-  return /^https?:/i.test(fromName) ? fromName : '';
+  const attribute = (selector, name) => (doc.querySelector(selector)?.getAttribute(name) || '').trim();
+  const isAbsolute = (value) => /^https?:\/\//i.test(value);
+  const canonical = attribute('link[rel~=canonical]', 'href'),
+    ogUrl = attribute('meta[property="og:url"]', 'content');
+  if (isAbsolute(canonical)) return canonical;
+  // `.href` would resolve a relative address against Cove's own address.
+  const base = [ogUrl, attribute('base[href]', 'href')].find(isAbsolute);
+  if (canonical && base) {
+    try {
+      return new URL(canonical, base).href;
+    } catch {}
+  }
+  if (isAbsolute(ogUrl)) return ogUrl;
+  let fromName = fileName.replace(/\.html?$/i, '');
+  try {
+    fromName = decodeURIComponent(fromName);
+  } catch {} // a plain "%" in the file name
+  return isAbsolute(fromName) ? fromName : '';
 }
 export function hasUnsafeMarkup(html) {
   const doc = new DOMParser().parseFromString(html, 'text/html');

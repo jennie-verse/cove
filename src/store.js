@@ -57,7 +57,11 @@ async function tx(storeNames, mode, work) {
       value = work(t);
       // Observe request rejection immediately, before the abort event, so a
       // handled duplicate/quota failure cannot become an unhandled rejection.
-      Promise.resolve(value).catch(reject);
+      // The rest of the transaction is rolled back with it.
+      Promise.resolve(value).catch((e) => {
+        reject(e);
+        try { t.abort(); } catch {}
+      });
     } catch (e) {
       try { t.abort(); } catch {}
       reject(e);
@@ -72,6 +76,53 @@ export const put = (store, value) =>
   tx([store], 'readwrite', (t) => request(t.objectStore(store).put(value)));
 export const remove = (store, key) =>
   tx([store], 'readwrite', (t) => request(t.objectStore(store).delete(key)));
+/** Change some fields of one link. The current row is read and written in one
+    transaction, so a screen that still holds an older copy of the link cannot
+    undo a newer change, and a link that was deleted meanwhile stays deleted.
+    `changes` is an object or a function of the current row. `touch: false`
+    keeps updatedAt: use it for values that must not win over a real edit made
+    on another device (reading position, article storage). */
+export async function patchItem(id, changes, { touch = true } = {}) {
+  return tx(['items'], 'readwrite', async (t) => {
+    const store = t.objectStore('items');
+    const row = await request(store.get(id));
+    if (!row) return null;
+    const next = { ...row, ...(typeof changes === 'function' ? changes(row) : changes), id: row.id };
+    if (touch) next.updatedAt = Math.max(Date.now(), (row.updatedAt || 0) + 1);
+    await request(store.put(next));
+    return next;
+  });
+}
+/** Remove saved article bodies only. The links themselves are never touched
+    beyond `hasArticle`, which is a per-device value and not a synced edit. */
+export async function releaseArticles(ids) {
+  return tx(['items', 'articles'], 'readwrite', async (t) => {
+    for (const id of ids) {
+      t.objectStore('articles').delete(id);
+      const row = await request(t.objectStore('items').get(id));
+      if (row) t.objectStore('items').put({ ...row, hasArticle: false });
+    }
+  });
+}
+/** Run a sync merge in one transaction: `merge` gets the current rows and
+    returns what to delete and write. Nothing the user does meanwhile can fall
+    between the read and the write, and a failure rolls everything back. */
+export async function applyMerge(merge) {
+  return tx(['items', 'folders', 'articles', 'annotations'], 'readwrite', async (t) => {
+    const read = (name) => request(t.objectStore(name).getAll());
+    const [items, folders, annotations] = await Promise.all([read('items'), read('folders'), read('annotations')]);
+    const result = merge({ items, folders, annotations });
+    for (const id of result.deleteItems) {
+      t.objectStore('items').delete(id);
+      t.objectStore('articles').delete(id);
+      annotations.filter((a) => a.itemId === id).forEach((a) => t.objectStore('annotations').delete(a.id));
+    }
+    result.deleteFolders.forEach((id) => t.objectStore('folders').delete(id));
+    for (const name of ['folders', 'items', 'annotations'])
+      result[name].forEach((row) => t.objectStore(name).put(row));
+    return result;
+  });
+}
 export async function getByUrlKey(urlKey) {
   return tx(['items'], 'readonly', (t) =>
     request(t.objectStore('items').index('urlKey').get(urlKey)),

@@ -3,9 +3,11 @@
 */
 
 import * as store from './store.js';
-import { el, icon } from './ui.js';
-const relTime = (value) => {
-  const days = Math.max(0, Math.floor((Date.now() - value) / 86400000));
+import { el, icon, localDay } from './ui.js';
+// Calendar days, not 24-hour blocks: 23:50 last night is yesterday.
+export const relTime = (value, now = Date.now()) => {
+  const day = (time) => Date.parse(`${localDay(new Date(time))}T00:00:00Z`);
+  const days = Math.max(0, Math.round((day(now) - day(value)) / 86400000)) || 0;
   return days === 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
 };
 export async function libraryData({

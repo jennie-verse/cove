@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateBackup } from '../src/backup.js';
+import { validateBackup, mergeLink } from '../src/backup.js';
 
 test('backup from a different app is rejected', () => {
   assert.throws(() => validateBackup({ app: 'tide', schema: 2, items: [], folders: [] }));
@@ -60,7 +60,32 @@ test('malformed records are rejected before restore can replace local data', () 
     assert.throws(() => validateBackup({ ...base, items: [item] }));
   }
   assert.throws(() => validateBackup({ ...base, folders: [{ id: 'f1' }] }));
-  assert.throws(() => validateBackup({ ...base, annotations: [{ id: 'a1', itemId: 'missing' }] }));
   const item = { id: 'c1', url: 'https://example.com', tags: [] };
   assert.throws(() => validateBackup({ ...base, items: [item, item] }));
+});
+
+test('a highlight without its link does not block the whole restore', () => {
+  const data = { app: 'cove', schema: 3, folders: [], items: [], annotations: [{ id: 'a1', itemId: 'missing' }] };
+  assert.equal(validateBackup(data).annotations.length, 1);
+});
+
+test('merge restore keeps the newer link and loses nothing from the other one', () => {
+  const link = (o) => ({ id: 'c1', url: 'https://example.com/a', urlKey: 'https://example.com/a', host: 'example.com',
+    title: 'A', state: 'inbox', folderId: null, tags: [], note: '', pinned: false, addedAt: 1, updatedAt: 100, hasArticle: true, ...o });
+  const local = link({ state: 'done', doneAt: 500, title: 'Edited', tags: ['new'], note: 'mine', updatedAt: 500 });
+  const old = mergeLink(local, link({ id: 'x', tags: ['old'], note: 'backup' }), 'f1');
+  assert.equal(old.id, 'c1');
+  assert.equal(old.state, 'done');
+  assert.equal(old.title, 'Edited');
+  assert.deepEqual(old.tags, ['new', 'old']);
+  assert.equal(old.note, 'mine\n\nbackup');
+  assert.equal(old.folderId, 'f1');
+  assert.ok(old.updatedAt > 500);
+  // Restoring the same backup twice changes nothing more.
+  assert.deepEqual(mergeLink(old, link({ id: 'x', tags: ['old'], note: 'backup' }), 'f1'), old);
+  const newer = mergeLink(local, link({ state: 'reading', title: 'Later', updatedAt: 900 }), null);
+  assert.equal(newer.state, 'reading');
+  assert.equal(newer.title, 'Later');
+  assert.equal(newer.note, 'mine');
+  assert.equal(newer.hasArticle, true);
 });

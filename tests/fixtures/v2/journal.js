@@ -6,7 +6,7 @@
    ../../shared/v2/journal.js (src/journal.js) — see docs/README-KO.md.
    If shared/v2/journal.js's contract ever changes, refresh this file to
    match; do not diverge it on purpose.
-   ==========================================================================
+   ========================================================================== 
    shared/v2/journal.js
    Date-based journal projection contract and GitHub Contents API writer.
 
@@ -17,17 +17,18 @@
    retained in module state or written to the pending queue.
    ========================================================================== */
 
-import { listDir, readFile, writeFile, SyncError } from '../v1/sync.js';
+import { listDir, readFile, writeFile, SyncError } from './sync.js';
 
 export const JOURNAL_VERSION = 1;
 export const JOURNAL_MAX_BYTES = 900_000;
 export const JOURNAL_DEBOUNCE_MS = 4_000;
 export const JOURNAL_APPS = Object.freeze([
-  'tide', 'focus', 'loom', 'petal', 'folio', 'quill', 'slate', 'grove', 'today', 'cove',
+  'tide', 'clip', 'focus', 'loom', 'petal', 'folio', 'quill', 'slate', 'grove', 'today', 'cove',
 ]);
 
 export const JOURNAL_KINDS = Object.freeze({
   tide: ['clip', 'dump', 'item-activity'],
+  clip: ['clip', 'item-activity'],
   focus: ['session'],
   loom: ['block', 'block-activity'],
   petal: [
@@ -39,15 +40,16 @@ export const JOURNAL_KINDS = Object.freeze({
   ],
   folio: [
     'file-activity',
+    'reading-session',
     'excerpt-exported',
     'highlight-created', 'highlight-updated',
     'note-created', 'note-updated',
   ],
   quill: ['file-activity'],
-  slate: ['board-activity'],
-  grove: ['map-activity'],
+  slate: ['board-activity', 'usage-session'],
+  grove: ['map-activity', 'usage-session'],
   today: ['task', 'task-activity'],
-  cove: ['link-saved', 'link-activity', 'highlight-created', 'highlight-updated', 'note-created', 'note-updated', 'excerpt-exported'],
+  cove: ['link-saved', 'link-activity', 'reading-session', 'highlight-created', 'highlight-updated', 'note-created', 'note-updated', 'excerpt-exported'],
 });
 
 const DATE_RE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
@@ -242,12 +244,34 @@ export function mergeRecords(entries, { includeDeleted = false } = {}) {
       || a.record.id.localeCompare(b.record.id));
 }
 
+// The stored item is still exactly the one that was read (nothing newer was queued under its key).
+function sameItem(a, b) {
+  return Boolean(a && b) && a.rev === b.rev && a.queuedAt === b.queuedAt
+    && JSON.stringify(a.record) === JSON.stringify(b.record);
+}
+
+let revisionCounter = 0;
+function nextRevision() {
+  revisionCounter += 1;
+  return `${Date.now().toString(36)}-${revisionCounter}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function createMemoryQueue(initial = []) {
   const records = new Map(initial.map((item) => [item.key, structuredClone(item)]));
   return {
     async put(item) { records.set(item.key, structuredClone(item)); },
     async list() { return [...records.values()].map((item) => structuredClone(item)); },
     async remove(keys) { keys.forEach((key) => records.delete(key)); },
+    // changes: [{ before, after }]. after === null deletes. Items queued meanwhile are left alone.
+    async settle(changes) {
+      let skipped = 0;
+      changes.forEach(({ before, after }) => {
+        if (!records.has(before.key)) return;
+        if (!sameItem(records.get(before.key), before)) { skipped += 1; return; }
+        if (after) records.set(before.key, structuredClone(after)); else records.delete(before.key);
+      });
+      return skipped;
+    },
     async replace(items) {
       records.clear();
       items.forEach((item) => records.set(item.key, structuredClone(item)));
@@ -279,10 +303,12 @@ async function pendingTransaction(namespace, mode, callback) {
     return await new Promise((resolve, reject) => {
       const transaction = db.transaction(DB_STORE, mode);
       const result = callback(transaction.objectStore(DB_STORE));
-      transaction.oncomplete = () => resolve(result);
-      transaction.onerror = () => reject(new JournalError('Journal queue operation failed.', {
+      const fail = () => reject(new JournalError('Journal queue operation failed.', {
         type: 'storage', code: 'JOURNAL_STORAGE', cause: transaction.error,
       }));
+      transaction.oncomplete = () => resolve(typeof result === 'function' ? result() : result);
+      transaction.onerror = fail;
+      transaction.onabort = fail; // a commit-time quota failure fires abort without error
     });
   } finally {
     db.close();
@@ -300,6 +326,18 @@ export function createIndexedDbQueue(namespace) {
     })),
     remove: (keys) => pendingTransaction(namespace, 'readwrite', (store) => {
       keys.forEach((key) => store.delete(key));
+    }),
+    settle: (changes) => pendingTransaction(namespace, 'readwrite', (store) => {
+      let skipped = 0;
+      changes.forEach(({ before, after }) => {
+        const request = store.get(before.key);
+        request.onsuccess = () => {
+          if (!request.result) return;
+          if (!sameItem(request.result, before)) { skipped += 1; return; }
+          if (after) store.put(after); else store.delete(before.key);
+        };
+      });
+      return () => skipped;
     }),
     replace: (items) => pendingTransaction(namespace, 'readwrite', (store) => {
       store.clear();
@@ -346,13 +384,15 @@ async function loadParts({ io, config, app, date, context }) {
     .filter((entry) => entry.type === 'file' && Number.isInteger(entry.part))
     .sort((a, b) => a.part - b.part);
   const parts = [];
+  parts.unreadable = []; // part numbers that exist but are damaged: never overwritten, never reused
   for (const entry of candidates) {
     const file = await io.readFile(config, entry.path);
     if (!file.exists) continue;
     let parsed;
-    try { parsed = JSON.parse(file.content); } catch { continue; }
+    try { parsed = JSON.parse(file.content); } catch { parts.unreadable.push(entry.part); continue; }
     const envelope = validateEnvelope(parsed, { app, context, date, part: entry.part });
     if (envelope) parts.push({ path: entry.path, sha: file.sha, envelope });
+    else parts.unreadable.push(entry.part);
   }
   return parts;
 }
@@ -367,9 +407,15 @@ function placeRecords({ app, date, context, parts, records, maxBytes, updatedAt 
     original: JSON.stringify(part.envelope),
     envelope: structuredClone(part.envelope),
   }));
+  const freePart = (start) => {
+    let number = start;
+    while ((parts.unreadable || []).includes(number)) number += 1;
+    return number;
+  };
   if (!working.length) {
-    working.push({ path: activityPath(app, date, context, 1), sha: null,
-      envelope: emptyPart(app, date, context, 1, updatedAt), original: null });
+    const first = freePart(1);
+    working.push({ path: activityPath(app, date, context, first), sha: null,
+      envelope: emptyPart(app, date, context, first, updatedAt), original: null });
   }
 
   const rejected = [];
@@ -411,7 +457,7 @@ function placeRecords({ app, date, context, parts, records, maxBytes, updatedAt 
     next.records.push(record);
     next.updatedAt = updatedAt;
     if (envelopeBytes(next) > maxBytes) {
-      const partNumber = last.envelope.part + 1;
+      const partNumber = freePart(last.envelope.part + 1);
       last = { path: activityPath(app, date, context, partNumber), sha: null,
         envelope: emptyPart(app, date, context, partNumber, updatedAt), original: null };
       last.envelope.records.push(record);
@@ -550,6 +596,7 @@ export function createJournalClient({
   if (typeof resolveConfig !== 'function') throw new JournalError('resolveConfig is required.');
   let timer = null;
   let flushing = null;
+  let destroyed = false;
   const emit = (state) => { if (typeof onState === 'function') onState(state); };
 
   async function enqueue(record, options = {}) {
@@ -557,12 +604,12 @@ export function createJournalClient({
     const validated = validateRecord(app, record);
     const date = options.date || localDate(validated.at);
     if (!isDate(date)) throw new JournalError('Invalid journal date.');
-    const item = { key: `${date}::${validated.id}`, date, record: validated, queuedAt: localIso(now()) };
+    const item = { key: `${date}::${validated.id}`, date, record: validated, queuedAt: localIso(now()), rev: nextRevision() };
     await queue.put(item);
     if (options.previousDate && options.previousDate !== date) {
       const tombstone = { ...validated, updatedAt: localIso(now()), deleted: true };
       await queue.put({ key: `${options.previousDate}::${validated.id}`, date: options.previousDate,
-        record: tombstone, queuedAt: localIso(now()) });
+        record: tombstone, queuedAt: localIso(now()), rev: nextRevision() });
     }
     schedule();
     const pendingCount = await queue.count();
@@ -591,6 +638,7 @@ export function createJournalClient({
       });
       let written = 0;
       const rejected = [];
+      let firstError = null;
       for (const [date, dateItems] of groups) {
         try {
           const result = await writeRecordsForDate({
@@ -598,33 +646,49 @@ export function createJournalClient({
           });
           written += result.written;
           rejected.push(...result.rejected);
-          await queue.remove(dateItems.map((item) => item.key));
+          // Only what was sent leaves the queue; a newer version queued meanwhile stays.
+          if (typeof queue.settle === 'function') {
+            await queue.settle(dateItems.map((item) => ({ before: item, after: null })));
+          } else {
+            await queue.remove(dateItems.map((item) => item.key));
+          }
         } catch (error) {
+          // One bad date must not block the others; a lost connection or token affects them all.
+          if (error?.type !== 'auth' && error?.type !== 'network' && error?.type !== 'storage') {
+            firstError = firstError || error;
+            continue;
+          }
           const pendingCount = await queue.count();
           emit({ status: 'error', pendingCount, errorCode: safeErrorCode(error) });
           return { written, rejected, pendingCount, error };
         }
       }
       const pendingCount = await queue.count();
+      if (firstError) {
+        emit({ status: 'error', pendingCount, errorCode: safeErrorCode(firstError) });
+        return { written, rejected, pendingCount, error: firstError };
+      }
       emit({ status: rejected.length ? 'partial' : 'ready', pendingCount,
         lastSuccessfulWriteAt: localIso(now()) });
       return { written, rejected, pendingCount, error: null };
     })();
-    try { return await flushing; } finally { flushing = null; }
+    let result = null;
+    try { result = await flushing; } finally { flushing = null; }
+    // Records queued while this upload was running: send them too. Never after an error (no retry loop).
+    if (result && !result.error && result.pendingCount > 0 && isEnabled()) schedule();
+    return result;
   }
 
   function schedule() {
+    if (destroyed) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => { timer = null; flush().catch(() => {}); }, debounceMs);
   }
 
   const resume = () => flush().catch(() => {});
+  const onVisibility = () => { if (document.visibilityState === 'visible') resume(); };
   if (typeof window !== 'undefined') window.addEventListener('online', resume);
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') resume();
-    });
-  }
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
 
   return {
     enqueue,
@@ -637,24 +701,35 @@ export function createJournalClient({
     pendingCount: () => queue.count(),
     transformPending: async (transform) => {
       if (typeof transform !== 'function') throw new JournalError('Pending transform is required.');
-      const items = await queue.list();
-      const transformed = [];
-      for (const item of items) {
-        const nextRecord = await transform(structuredClone(item.record), {
-          date: item.date, queuedAt: item.queuedAt,
-        });
-        if (nextRecord == null) continue;
-        transformed.push({ ...item, record: validateRecord(app, nextRecord) });
-      }
-      if (typeof queue.replace !== 'function') {
+      if (typeof queue.settle !== 'function' && typeof queue.replace !== 'function') {
         throw new JournalError('Pending queue cannot be transformed safely.', {
           type: 'storage', code: 'JOURNAL_QUEUE_TRANSFORM_UNAVAILABLE',
         });
       }
-      await queue.replace(transformed);
+      let transformed = 0;
+      let removed = 0;
+      // Repeat when something was queued under a key while its transform was running.
+      for (let pass = 0; pass < 5; pass += 1) {
+        const changes = [];
+        for (const item of await queue.list()) {
+          const nextRecord = await transform(structuredClone(item.record), {
+            date: item.date, queuedAt: item.queuedAt,
+          });
+          changes.push({ before: item, after: nextRecord == null ? null
+            : { ...item, record: validateRecord(app, nextRecord), rev: nextRevision() } });
+        }
+        const kept = changes.filter((change) => change.after);
+        if (pass === 0) transformed = kept.length;
+        removed += changes.length - kept.length;
+        if (typeof queue.settle !== 'function') {
+          await queue.replace(kept.map((change) => change.after));
+          break;
+        }
+        if (!await queue.settle(changes)) break;
+      }
       const pendingCount = await queue.count();
       emit({ status: pendingCount ? 'pending' : 'ready', pendingCount });
-      return { transformed: transformed.length, removed: items.length - transformed.length, pendingCount };
+      return { transformed, removed, pendingCount };
     },
     redactRange: async ({ from, to, transform }) => {
       if (typeof transform !== 'function') {
@@ -699,10 +774,11 @@ export function createJournalClient({
               updatedAt: localIso(now()),
             });
             await queue.put({
-              key: `${date}::${next.id}`, date, record: next, queuedAt: localIso(now()),
+              key: `${date}::${next.id}`, date, record: next, queuedAt: localIso(now()), rev: nextRevision(),
             });
             redactedRecords += 1;
           }
+          if (flushing) await flushing.catch(() => {}); // an upload already running does not include these
           const result = await flush();
           if (result.error) throw result.error;
           processedDates += 1;
@@ -720,8 +796,10 @@ export function createJournalClient({
       status: { ...status, reportedAt: status.reportedAt || localIso(now()), pendingCount: await queue.count() },
     }),
     destroy() {
+      destroyed = true;
       if (timer) clearTimeout(timer);
       if (typeof window !== 'undefined') window.removeEventListener('online', resume);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     },
   };
 }

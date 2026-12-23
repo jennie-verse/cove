@@ -5,6 +5,13 @@
 import * as store from './store.js';
 import { el, openModal, closeModal, modalLayout, toast } from './ui.js';
 import { exportItemsMarkdown } from './annotation.js';
+import { markFoldersDeleted } from './sync.js';
+// Sync keeps the version of a folder that was changed last.
+const touched = (folder, changes) => ({
+  ...folder,
+  ...changes,
+  updatedAt: Math.max(Date.now(), (folder.updatedAt || 0) + 1),
+});
 export async function createFolder(name) {
   const trimmed = String(name || '')
     .trim()
@@ -13,19 +20,23 @@ export async function createFolder(name) {
   const folders = await store.all('folders');
   if (folders.some((f) => f.name.toLocaleLowerCase() === trimmed.toLocaleLowerCase()))
     throw new Error('That folder already exists.');
+  const now = Date.now();
   const row = {
     id: store.makeId('f'),
     name: trimmed,
     order: folders.length,
-    createdAt: Date.now(),
+    createdAt: now,
+    updatedAt: now,
   };
   await store.put('folders', row);
   return row;
 }
 export async function deleteFolder(id) {
+  const folder = await store.get('folders', id);
+  if (folder) markFoldersDeleted([folder]);
   const items = await store.all('items');
   for (const item of items.filter((i) => i.folderId === id))
-    await store.put('items', { ...item, folderId: null, updatedAt: Date.now() });
+    await store.patchItem(item.id, (row) => ({ folderId: row.folderId === id ? null : row.folderId }));
   await store.remove('folders', id);
 }
 export async function renameFolder(id, name) {
@@ -42,7 +53,7 @@ export async function renameFolder(id, name) {
     throw new Error('That folder already exists.');
   const folder = await store.get('folders', id);
   if (!folder) return;
-  await store.put('folders', { ...folder, name: trimmed });
+  await store.put('folders', touched(folder, { name: trimmed }));
 }
 export async function moveFolder(id, direction) {
   const folders = (await store.all('folders')).sort((a, b) => a.order - b.order);
@@ -51,8 +62,8 @@ export async function moveFolder(id, direction) {
   if (index < 0 || swapWith < 0 || swapWith >= folders.length) return;
   const a = folders[index],
     b = folders[swapWith];
-  await store.put('folders', { ...a, order: b.order });
-  await store.put('folders', { ...b, order: a.order });
+  await store.put('folders', touched(a, { order: b.order }));
+  await store.put('folders', touched(b, { order: a.order }));
 }
 export function folderPicker(folders, current, onPick, { manage } = {}) {
   const list = el('div', { class: 'folder-list' });

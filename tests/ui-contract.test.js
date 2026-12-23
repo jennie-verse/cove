@@ -43,7 +43,7 @@ test('foldable and Mac layout rules exist and the build stamp matches everywhere
   assert.match(css, /@media\(max-width:400px\)/);
   assert.match(css, /@media\(hover:hover\) and \(pointer:fine\)/);
   const build = version.match(/APP_BUILD = "([^"]+)"/)?.[1];
-  assert.equal(build, '2026.11.12-foldable5');
+  assert.equal(build, '2026.12.23-audit1');
   assert.ok(sw.includes(`cove-v1-${build}`));
   assert.match(frame, /addEventListener\('resize'/);
 });

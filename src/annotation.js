@@ -3,7 +3,7 @@
 */
 
 import * as store from './store.js';
-import { download } from './ui.js';
+import { download, localDay } from './ui.js';
 const yaml = (v) => JSON.stringify(String(v ?? ''));
 const safeName = (v) =>
   String(v || 'Untitled')
@@ -72,7 +72,7 @@ export function serializeDocumentAnnotations(
 export async function exportItemMarkdown(item, folderName = '') {
   const notes = await store.annotationsFor(item.id);
   download(
-    `${safeName(item.title || item.host)}--cove-notes-${new Date().toISOString().slice(0, 10)}.md`,
+    `${safeName(item.title || item.host)}--cove-notes-${localDay()}.md`,
     serializeDocumentAnnotations(notes, item, folderName),
     'text/markdown;charset=utf-8',
   );
@@ -122,7 +122,7 @@ export async function exportItemsMarkdown(items, folderNameFor = () => 'Unsorted
     });
   }
   download(
-    `${label}-${new Date().toISOString().slice(0, 10)}.md`,
+    `${label}-${localDay()}.md`,
     serializeMultiItemAnnotations(entries),
     'text/markdown;charset=utf-8',
   );

@@ -3,11 +3,11 @@
 */
 
 import * as store from './store.js';
-import { el, toast, openModal, closeModal, modalLayout } from './ui.js';
+import { el, toast, copyText, openModal, closeModal, modalLayout } from './ui.js';
 import { exportBackup, restoreBackup } from './backup.js';
 import { manageFolders } from './folders.js';
 import { importHtmlFiles } from './import.js';
-import { releaseOldArticles } from './retention.js';
+import { findOldArticles } from './retention.js';
 import * as sync from './sync.js';
 import * as journal from './journal.js';
 import { APP_BUILD } from './version.js';
@@ -22,7 +22,9 @@ const row = (label, value, action, extra = null) =>
     el('span', { class: 'row-value', text: value }),
     extra || el('span', { text: '›', 'aria-hidden': 'true' }),
   ]);
-export async function renderSettings(main, { onBack, onChange }) {
+export async function renderSettings(main, { onBack, onChange, isCurrent = () => true }) {
+  const articles = await store.all('articles');
+  if (!isCurrent()) return;
   main.className = 'settings-view';
   main.replaceChildren(
     el('h1', { class: 'view-title', text: 'Settings' }),
@@ -38,25 +40,20 @@ export async function renderSettings(main, { onBack, onChange }) {
     ),
   );
   const reading = el('section', { class: 'section' });
-  const articles = await store.all('articles');
   reading.append(
     row(
       'Storage',
       `${articles.length} saved article${articles.length === 1 ? '' : 's'}`,
-      async () => {
-        const result = await releaseOldArticles(30);
-        toast(`Released ${result.count} old article${result.count === 1 ? '' : 's'}.`);
-        onChange();
-      },
+      () => storageDialog(onChange),
     ),
     row(
       'Auto-tidy',
-      localStorage.getItem('cove.autoTidy') === 'on' ? 'On · after 6 months' : 'Off',
+      localStorage.getItem('cove.autoTidy') === 'on' ? 'On · article bodies only, 6 months after Done' : 'Off',
       () => {
         const on = localStorage.getItem('cove.autoTidy') !== 'on';
         localStorage.setItem('cove.autoTidy', on ? 'on' : 'off');
         toast(`Auto-tidy ${on ? 'on' : 'off'}.`);
-        renderSettings(main, { onBack, onChange });
+        onChange();
       },
     ),
   );
@@ -65,9 +62,13 @@ export async function renderSettings(main, { onBack, onChange }) {
     row('Folders', 'Manage folders', () => manageFolders(onChange)),
     row('Import HTML', 'Saved article files', () =>
       pickFiles('.html,.htm', true, async (files) => {
-        const result = await importHtmlFiles(files);
+        const result = await importHtmlFiles(files),
+          failed = result.filter((r) => !r.ok),
+          count = result.length - failed.length;
         toast(
-          `${result.filter((r) => r.ok).length} article${result.filter((r) => r.ok).length === 1 ? '' : 's'} imported.`,
+          `${count} article${count === 1 ? '' : 's'} imported.` +
+            (failed.length ? ` ${failed.length} failed — ${failed[0].file}: ${failed[0].reason}` : ''),
+          { timeout: failed.length ? 9000 : 5000 },
         );
         onChange();
       }),
@@ -98,12 +99,12 @@ export async function renderSettings(main, { onBack, onChange }) {
       },
     ),
     row('Journal', journal.isEnabled() ? 'On · Daybook' : 'Off', () => journalDialog(onChange)),
-    row('Shortcut', 'Copy Save to cove URL', async () => {
-      await navigator.clipboard.writeText(
-        'https://jennie-verse.github.io/cove/?add=[URL]&title=[TITLE]',
-      );
-      toast('Shortcut URL copied.');
-    }),
+    row('Shortcut', 'Copy Save to cove URL', () =>
+      copyText(
+        'https://jennie-verse.github.io/cove/?add=[URL-ENCODED URL]&title=[URL-ENCODED TITLE]',
+        'Copied. Put the URL Encode results in the two brackets.',
+      ),
+    ),
   );
   const about = el('section', { class: 'section' });
   about.append(
@@ -116,9 +117,10 @@ export async function renderSettings(main, { onBack, onChange }) {
         confirm('Delete every Cove item?') &&
         confirm('This cannot be undone. Delete all items now?')
       ) {
-        const items = await store.all('items');
+        // Marked first: a sync that runs in between must not bring them back.
+        sync.markDeletedMany(await store.all('items'));
+        sync.markFoldersDeleted(await store.all('folders'));
         await store.clearAll();
-        sync.markDeletedMany(items.map((item) => item.urlKey));
         toast('All Cove data deleted.');
         onChange();
         onBack();
@@ -183,6 +185,40 @@ function fontDialog(onChange) {
     ),
   );
 }
+async function storageDialog(onChange) {
+  const ids = await findOldArticles(30);
+  if (!ids.length) {
+    toast('Nothing to release. Every saved article was opened in the last 30 days, is pinned, or has highlights.', { timeout: 8000 });
+    return;
+  }
+  const count = `${ids.length} saved article${ids.length === 1 ? '' : 's'}`;
+  openModal(
+    modalLayout(
+      'Release old articles',
+      el('p', {
+        text: `${count} not opened for 30 days will be removed from this device. The links and notes stay, but the article text cannot be recovered. To read it here again, import its HTML file again.`,
+      }),
+      [
+        el('button', { class: 'soft-btn', type: 'button', text: 'Cancel', onclick: closeModal }),
+        el('button', {
+          class: 'outline-btn danger',
+          type: 'button',
+          text: 'Release',
+          onclick: async () => {
+            try {
+              await store.releaseArticles(ids);
+              closeModal();
+              toast(`Released ${count}.`);
+              onChange();
+            } catch {
+              toast('The articles could not be released.');
+            }
+          },
+        }),
+      ],
+    ),
+  );
+}
 function sortDialog(onChange) {
   const select = el(
     'select',
@@ -224,15 +260,18 @@ function pickFiles(accept, multiple, handler) {
 }
 function restoreDialog(file, onChange) {
   if (!file) return;
-  const body = el('p', { text: 'Merge keeps local items. Replace replaces local data after the backup is checked.' });
+  const body = el('p', { text: 'Merge keeps local items; for a link in both, the newer version wins. Replace replaces local data after the backup is checked.' });
   let restoring = false;
   const restore = async (mode) => {
     if (restoring) return;
     restoring = true;
     try {
-      const n = await restoreBackup(file, mode);
+      const { count, skipped } = await restoreBackup(file, mode);
       closeModal();
-      toast(`${n} items restored.`);
+      toast(
+        `${count} items restored.` +
+          (skipped ? ` ${skipped} highlight${skipped === 1 ? '' : 's'} without a link skipped.` : ''),
+      );
       onChange();
     } catch (error) {
       toast(error.message || 'Backup could not be restored.');
@@ -262,7 +301,10 @@ function restoreDialog(file, onChange) {
   );
 }
 function syncDialog(onChange) {
+  let shown = null; // the current content, to notice that the user closed the dialog
+  const typed = { token: '', device: null };
   const paint = () => {
+    if (shown && !(shown.isConnected && document.querySelector('#modal').open)) return;
     const token = el('input', {
         type: 'password',
         placeholder: 'Paste token',
@@ -271,10 +313,13 @@ function syncDialog(onChange) {
       device = el('input', {
         type: 'text',
         placeholder: 'iphone-home',
-        value: sync.getContextLabel(),
+        value: typed.device ?? sync.getContextLabel(),
         maxlength: 40,
         autocomplete: 'off',
       });
+    token.value = typed.token;
+    token.addEventListener('input', () => { typed.token = token.value; });
+    device.addEventListener('input', () => { typed.device = device.value; });
 
     const toggleBtn = el('button', {
       type: 'button',
@@ -295,6 +340,7 @@ function syncDialog(onChange) {
         }
         try {
           await sync.enable(device.value.trim());
+          typed.device = null;
           toast('Sync turned on.');
           paint();
           onChange();
@@ -308,7 +354,7 @@ function syncDialog(onChange) {
       },
     });
 
-    const body = el('div', {}, [
+    const body = shown = el('div', {}, [
       el('p', {
         class: 'help',
         text: 'Merges Cove links, folders, and annotations between separate storage contexts — Safari, the Home Screen app, another device like a Mac — through a private GitHub repository. Article bodies are never uploaded.',
@@ -332,7 +378,7 @@ function syncDialog(onChange) {
               return;
             }
             sync.setToken(token.value);
-            token.value = '';
+            typed.token = '';
             toast('Token saved.');
             paint();
           },
@@ -367,6 +413,7 @@ function syncDialog(onChange) {
               return;
             }
             await sync.ensureContext(label);
+            typed.device = null;
             toast('Name saved.');
             paint();
           },

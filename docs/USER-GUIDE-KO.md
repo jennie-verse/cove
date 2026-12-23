@@ -17,3 +17,9 @@
 백업 파일의 schema 버전 호환은 `BACKUP-RESTORE-KO.md`를 참고하세요.
 
 Journal의 content 포함 설정이 꺼져 있으면 Reader 및 `Open in Safari` 세션 제목은 `Cove article`로 비식별화됩니다. 설정을 명시적으로 켠 경우에만 실제 기사 제목이 Daybook Journal에 포함됩니다.
+
+## 저장한 기사 본문 정리
+
+- `Settings → Storage`: 30일 동안 열지 않은 본문의 개수를 먼저 보여 주고, **Release**를 눌러야 지웁니다. 지운 본문은 되돌릴 수 없고, 다시 읽으려면 HTML 파일을 다시 가져와야 합니다.
+- `Settings → Auto-tidy`: Done으로 옮긴 지 6개월이 지난 링크의 본문만 지웁니다.
+- 두 기능 모두 링크·태그·메모는 지우지 않으며, 핀을 꽂았거나 Reader에서 하이라이트·메모를 단 기사는 건너뜁니다.

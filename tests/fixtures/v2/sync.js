@@ -1,15 +1,18 @@
 /* TEST-ONLY SNAPSHOT — not used by the deployed app. Copied from
-   Published/shared/v1/sync.js (never modified) purely so
+   Published/shared/v2/sync.js (never modified) purely so
    tests/fixtures/v2/journal.js can resolve its own import in CI, which only
    checks out this repo. The real app imports the canonical deployed module
-   at ../../shared/v1/sync.js (src/sync.js) — see docs/README-KO.md.
+   at ../../shared/v2/sync.js (src/sync.js) — see docs/README-KO.md.
    ==========================================================================
-   shared/v1/sync.js
+   shared/v2/sync.js
    GitHub Contents API 읽기/쓰기 + outbox 재전송 큐 (ES module)
 
-   ⚠️ v1/ 은 한 번 올린 뒤 절대 수정하지 않습니다.
-      고칠 일이 생기면 v2/ 를 새로 만들고 앱을 하나씩 옮깁니다.
-      자세한 내용은 저장소 루트의 README.md 를 확인하세요.
+   v1/sync.js 와 함수 이름·인자·저장 위치가 같고 두 가지만 다릅니다.
+   - 읽기 요청에 cache: 'no-store' 를 씁니다. GitHub API 응답은 60초 동안
+     브라우저에 캐시되므로(Cache-Control: max-age=60), 그대로 읽으면 방금 쓴
+     파일의 옛 sha 를 받아 다음 쓰기가 충돌(409/422)로 실패합니다.
+   - IndexedDB 트랜잭션이 저장 공간 부족 등으로 중단(abort)되면 끝없이 기다리지
+     않고 오류를 돌려줍니다.
 
    이 파일은 ES module 입니다 (import/export 사용).
    classic <script> 에서 쓰려면 같은 폴더의 sync-global.js 를 대신 불러오세요.
@@ -76,6 +79,7 @@ async function ghFetch(url, token, init = {}) {
   let res;
   try {
     res = await fetch(url, {
+      cache: 'no-store',
       ...init,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -279,6 +283,7 @@ async function withOutboxStore(namespace, mode, fn) {
       const result = fn(store);
       tx.oncomplete = () => resolve(result);
       tx.onerror = () => reject(new SyncError('outbox 작업에 실패했습니다.', { type: 'unknown', cause: tx.error }));
+      tx.onabort = () => reject(new SyncError('outbox 작업에 실패했습니다.', { type: 'unknown', cause: tx.error }));
     });
   } finally {
     db.close();

@@ -3,7 +3,7 @@
 */
 
 import * as store from './store.js';
-import { el, icon, toast, openModal, closeModal, modalLayout } from './ui.js';
+import { el, icon, toast, copyText, openModal, closeModal, modalLayout } from './ui.js';
 import { libraryData, renderCard, counts } from './library.js';
 import { addLink, handleUrlIntake } from './intake.js';
 import { folderPicker, manageFolders } from './folders.js';
@@ -31,20 +31,43 @@ const iconButton = (name, label, fn) =>
   el('button', { class: 'icon-btn', type: 'button', 'aria-label': label, onclick: fn }, [
     icon(name),
   ]);
-async function render() {
+// Every render reads the database first, so a slower one can finish after a
+// newer one. Only the newest may touch the screen.
+let renderId = 0;
+let flushNote = async () => {};
+let refreshLibrary = null;
+async function render({ background = false } = {}) {
+  const run = ++renderId,
+    isCurrent = () => run === renderId;
+  await flushNote();
+  if (!isCurrent()) return;
   if (State.view !== 'reader') stopReaderSession();
   window.onscroll = null;
-  actions.replaceChildren();
+  refreshLibrary = null;
   appShell.classList.toggle('library-shell', State.view === 'library');
-  if (State.view === 'library') await renderLibrary();
-  else if (State.view === 'detail') await renderDetail();
-  else if (State.view === 'reader') await renderReaderView();
-  else if (State.view === 'settings') await renderSettingsView();
-  document.querySelector('#main').focus({ preventScroll: true });
+  if (State.view === 'library') await renderLibrary(isCurrent);
+  else if (State.view === 'detail') await renderDetail(isCurrent);
+  else if (State.view === 'reader') await renderReaderView(isCurrent);
+  else if (State.view === 'settings') await renderSettingsView(isCurrent);
+  if (isCurrent() && !background) main.focus({ preventScroll: true });
 }
-async function renderLibrary() {
-  main.className = 'library-view';
+/** After a sync: show new data without taking the focus or the search text. */
+function syncRender() {
+  if (State.view === 'library' && refreshLibrary && document.activeElement?.matches('.search')) refreshLibrary();
+  else if (State.view === 'library' || State.view === 'settings') render({ background: true });
+}
+const tabLabel = (tab, c) => tab[0].toUpperCase() + tab.slice(1) + (tab === 'done' ? '' : ` ${c[tab]}`);
+async function renderLibrary(isCurrent) {
   let data = await libraryData(State);
+  if (!isCurrent()) return;
+  if (!['all', 'unsorted'].includes(State.folderId) && !data.folders.some((f) => f.id === State.folderId)) {
+    // The chosen folder was deleted here or on another device.
+    State.folderId = 'all';
+    localStorage.setItem('cove.lastFolder', 'all');
+    data = await libraryData(State);
+    if (!isCurrent()) return;
+  }
+  main.className = 'library-view';
   const c = counts(data.items);
   const folderName =
     State.folderId === 'all'
@@ -52,7 +75,7 @@ async function renderLibrary() {
       : State.folderId === 'unsorted'
         ? 'Unsorted'
         : data.folders.find((f) => f.id === State.folderId)?.name || 'All folders';
-  actions.append(
+  actions.replaceChildren(
     el(
       'button',
       {
@@ -67,7 +90,7 @@ async function renderLibrary() {
               localStorage.setItem('cove.lastFolder', id);
               render();
             },
-            { manage: () => manageFolders(render) },
+            { manage: () => manageFolders(() => render()) },
           ),
       },
       [el('span', { text: folderName }), el('span', { text: '⌄' })],
@@ -76,7 +99,7 @@ async function renderLibrary() {
   );
   const tabs = el('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Reading status' });
   for (const tab of ['inbox', 'reading', 'done']) {
-    const label = tab[0].toUpperCase() + tab.slice(1) + (tab === 'done' ? '' : ` ${c[tab]}`);
+    const label = tabLabel(tab, c);
     tabs.append(
       el('button', {
         class: `tab${tab === 'reading' ? ' reading' : ''}`,
@@ -100,24 +123,32 @@ async function renderLibrary() {
     'aria-label': 'Search library',
     value: State.query,
   });
-  let timer;
+  let timer,
+    composing = false;
+  const refresh = async () => {
+    const query = State.query;
+    const next = await libraryData({ ...State, query });
+    if (composing || !search.isConnected || State.view !== 'library' || State.query !== query) return;
+    data = next;
+    shown.textContent = `${data.rows.length} shown`;
+    const c = counts(data.items);
+    ['inbox', 'reading', 'done'].forEach((tab, i) => {
+      tabs.children[i].textContent = tabLabel(tab, c);
+      tabs.children[i].setAttribute('aria-label', tabLabel(tab, c));
+    });
+    paintRows();
+  };
+  refreshLibrary = refresh;
   const updateSearch = () => {
     clearTimeout(timer);
     State.query = search.value;
-    const query = State.query;
-    timer = setTimeout(async () => {
-      const next = await libraryData({ ...State, query });
-      if (!search.isConnected || State.view !== 'library' || State.query !== query) return;
-      data = next;
-      shown.textContent = `${data.rows.length} shown`;
-      paintRows();
-    }, 150);
+    timer = setTimeout(refresh, 150);
   };
   search.addEventListener('input', (event) => {
     if (!event.isComposing) updateSearch();
   });
-  search.addEventListener('compositionstart', () => clearTimeout(timer));
-  search.addEventListener('compositionend', updateSearch);
+  search.addEventListener('compositionstart', () => { composing = true; clearTimeout(timer); });
+  search.addEventListener('compositionend', () => { composing = false; updateSearch(); });
   const searchWrap = el('div', { class: 'search-wrap' }, [icon('search'), search]);
   const toolbar = el('div', { class: 'toolbar' }, [
     searchWrap,
@@ -197,8 +228,9 @@ function emptyState(hasAny) {
       : null,
   ]);
 }
-async function renderDetail() {
+async function renderDetail(isCurrent) {
   const item = await store.get('items', State.itemId);
+  if (!isCurrent()) return;
   if (!item) {
     navigate('library');
     return;
@@ -208,7 +240,8 @@ async function renderDetail() {
     store.all('folders'),
     store.annotationsFor(item.id),
   ]);
-  actions.append(iconButton('more', 'Item menu', () => itemMenu(item, 'menu')));
+  if (!isCurrent()) return;
+  actions.replaceChildren(iconButton('more', 'Item menu', () => itemMenu(item, 'menu')));
   const title = el('h1', { class: 'view-title', text: item.title || item.host }),
     meta = el('div', {
       class: 'meta',
@@ -245,13 +278,7 @@ async function renderDetail() {
         class: `${value}${item.state === value ? ' active' : ''}`,
         text: value[0].toUpperCase() + value.slice(1),
         onclick: async () => {
-          const now = Date.now();
-          await store.put('items', {
-            ...item,
-            state: value,
-            doneAt: value === 'done' ? now : null,
-            updatedAt: now,
-          });
+          await store.patchItem(item.id, { state: value, doneAt: value === 'done' ? Date.now() : null });
           await journal.record('link-activity', item, {
             actions: [value === 'done' ? 'completed' : 'moved'],
           });
@@ -286,10 +313,18 @@ async function renderDetail() {
   let saveTimer;
   note.addEventListener('input', () => {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      await store.put('items', { ...item, note: note.value.slice(0, 2000), updatedAt: Date.now() });
-      toast('Note saved.', { timeout: 1300 });
-    }, 500);
+    // Also called before the next render and when the app goes to the background.
+    const save = async () => {
+      clearTimeout(saveTimer);
+      if (flushNote === save) flushNote = async () => {};
+      try {
+        if (await store.patchItem(item.id, { note: note.value.slice(0, 2000) })) toast('Note saved.', { timeout: 1300 });
+      } catch {
+        toast('The note could not be saved. Copy it before you leave this page.');
+      }
+    };
+    flushNote = save;
+    saveTimer = setTimeout(save, 500);
   });
   const info = el('section', { class: 'section' }, [
     detailRow('Status', status),
@@ -301,11 +336,7 @@ async function renderDetail() {
         text: folder?.name || 'Unsorted',
         onclick: () =>
           folderPicker(folders, item.folderId || 'unsorted', async (id) => {
-            await store.put('items', {
-              ...item,
-              folderId: id === 'unsorted' ? null : id,
-              updatedAt: Date.now(),
-            });
+            await moveToFolder(item, id);
             render();
           }),
       }),
@@ -359,10 +390,13 @@ async function renderDetail() {
     ]),
   );
 }
+const moveToFolder = (item, id) =>
+  store.patchItem(item.id, { folderId: ['all', 'unsorted'].includes(id) ? null : id });
 const detailRow = (label, value) =>
   el('div', { class: 'row' }, [el('span', { class: 'row-label', text: label }), value]);
-async function renderReaderView() {
+async function renderReaderView(isCurrent) {
   const item = await store.get('items', State.itemId);
+  if (!isCurrent()) return;
   if (!item) {
     navigate('library');
     return;
@@ -376,11 +410,12 @@ async function renderReaderView() {
       const folders = await store.all('folders');
       exportItemMarkdown(item, folders.find((f) => f.id === item.folderId)?.name || 'Unsorted');
     },
+    isCurrent,
   );
 }
-async function renderSettingsView() {
-  actions.append(iconButton('back', 'Back to library', () => navigate('library')));
-  await renderSettings(main, { onBack: () => navigate('library'), onChange: render });
+async function renderSettingsView(isCurrent) {
+  actions.replaceChildren(iconButton('back', 'Back to library', () => navigate('library')));
+  await renderSettings(main, { onBack: () => navigate('library'), onChange: () => render(), isCurrent });
 }
 function navigate(view, itemId = null) {
   State.view = view;
@@ -389,14 +424,20 @@ function navigate(view, itemId = null) {
   scrollTo(0, 0);
   render();
 }
+/** Opening alone is not an edit, so it must not win over a real one elsewhere. */
+const markOpened = (item) =>
+  store.patchItem(
+    item.id,
+    (row) => ({ openedAt: Date.now(), state: row.state === 'inbox' ? 'reading' : row.state }),
+    { touch: item.state === 'inbox' },
+  );
+function itemGone() {
+  toast('This link was deleted.');
+  navigate('library');
+}
 async function openItem(item, where) {
-  const updated = {
-    ...item,
-    openedAt: Date.now(),
-    state: item.state === 'inbox' ? 'reading' : item.state,
-    updatedAt: Date.now(),
-  };
-  await store.put('items', updated);
+  const updated = await markOpened(item);
+  if (!updated) return itemGone();
   await journal.record('link-activity', updated, { actions: ['opened'] });
   navigate(where, updated.id);
 }
@@ -409,13 +450,8 @@ async function openOriginal(item) {
   await finalizeExternalReadTracking();
   window.open(item.url, '_blank', 'noopener,noreferrer');
   extRead.writePendingExternal({ itemId: item.id, title: item.title || 'Untitled', startedAt: Date.now(), contentIncluded: journal.contentIncluded() });
-  const updated = {
-    ...item,
-    openedAt: Date.now(),
-    state: item.state === 'inbox' ? 'reading' : item.state,
-    updatedAt: Date.now(),
-  };
-  await store.put('items', updated);
+  const updated = await markOpened(item);
+  if (!updated) return itemGone();
   journal.record('link-activity', updated, { actions: ['opened'] }).catch(() => {});
   State.itemId = updated.id;
   render();
@@ -427,34 +463,44 @@ function addDialog() {
       placeholder: 'https://example.com/article',
     }),
     title = el('input', { type: 'text', placeholder: 'Title (optional)' }),
-    tags = el('input', { type: 'text', placeholder: 'finance, 공부' });
+    tags = el('input', { type: 'text', placeholder: 'finance, 공부' }),
+    error = el('p', { class: 'help danger', role: 'alert' }),
+    save = el('button', { class: 'primary-btn', type: 'submit', text: 'Save' });
   const body = el('div', {}, [
     el('label', { class: 'field' }, [el('span', { text: 'URL' }), url]),
     el('label', { class: 'field' }, [el('span', { text: 'Title' }), title]),
     el('label', { class: 'field' }, [el('span', { text: 'Tags' }), tags]),
+    error,
   ]);
+  const onSubmit = async () => {
+    if (save.disabled) return;
+    save.disabled = true;
+    error.textContent = '';
+    try {
+      const result = await addLink({ url: url.value, title: title.value, tags: tags.value });
+      if (!result.ok) {
+        error.textContent = result.reason;
+        url.focus();
+        return;
+      }
+      closeModal();
+      State.tab = 'inbox';
+      State.flashId = result.item.id;
+      toast(result.duplicate ? 'Already in cove.' : 'Saved to cove.');
+      if (!result.duplicate) journal.record('link-saved', result.item).catch(() => {});
+      render();
+    } catch (e) {
+      error.textContent = `The link could not be saved. ${e?.message || ''}`.trim();
+    } finally {
+      save.disabled = false;
+    }
+  };
   openModal(
     modalLayout('Add link', body, [
       el('button', { class: 'soft-btn', type: 'button', text: 'Cancel', onclick: closeModal }),
-      el('button', {
-        class: 'primary-btn',
-        type: 'button',
-        text: 'Save',
-        onclick: async () => {
-          const result = await addLink({ url: url.value, title: title.value, tags: tags.value });
-          if (!result.ok) {
-            toast(result.reason);
-            return;
-          }
-          closeModal();
-          State.tab = 'inbox';
-          State.flashId = result.item.id;
-          toast(result.duplicate ? 'Already in cove.' : 'Saved to cove.');
-          await journal.record('link-saved', result.item);
-          render();
-        },
-      }),
+      save,
     ]),
+    { onSubmit },
   );
   setTimeout(() => url.focus(), 50);
 }
@@ -489,7 +535,7 @@ function sortMenu() {
 }
 async function itemMenu(item, action) {
   if (action === 'pin') {
-    await store.put('items', { ...item, pinned: !item.pinned, updatedAt: Date.now() });
+    if (!(await store.patchItem(item.id, { pinned: !item.pinned }))) return itemGone();
     toast(item.pinned ? 'Unpinned.' : 'Pinned.');
     render();
     return;
@@ -512,11 +558,7 @@ async function itemMenu(item, action) {
       onclick: () => {
         closeModal();
         folderPicker(folders, item.folderId || 'unsorted', async (id) => {
-          await store.put('items', {
-            ...item,
-            folderId: id === 'unsorted' ? null : id,
-            updatedAt: Date.now(),
-          });
+          await moveToFolder(item, id);
           render();
         });
       },
@@ -526,9 +568,7 @@ async function itemMenu(item, action) {
       type: 'button',
       text: 'Copy link',
       onclick: async () => {
-        await navigator.clipboard.writeText(item.url);
-        closeModal();
-        toast('Link copied.');
+        if (await copyText(item.url, 'Link copied.')) closeModal();
       },
     }),
     el('button', {
@@ -546,16 +586,25 @@ async function itemMenu(item, action) {
       text: 'Delete',
       onclick: async () => {
         closeModal();
-        const article = await store.get('articles', item.id),
-          notes = await store.annotationsFor(item.id);
+        await flushNote();
+        const [current, article, annotations] = await Promise.all([
+          store.get('items', item.id),
+          store.get('articles', item.id),
+          store.all('annotations'),
+        ]);
+        if (!current) return itemGone();
+        const notes = annotations.filter((a) => a.itemId === item.id);
+        // Marked first: a sync that runs in between must not bring it back.
+        sync.markDeleted(current);
         await store.deleteItemCascade(item.id);
-        sync.markDeleted(item.urlKey);
         toast('Item deleted.', {
           action: {
             label: 'Undo',
             run: async () => {
-              sync.unmarkDeleted(item.urlKey);
-              await store.put('items', item);
+              // Later than the deletion, which another device may have read already.
+              const updatedAt = Math.max(Date.now(), sync.deletedAt(current.urlKey) + 1);
+              sync.unmarkDeleted(current.urlKey);
+              await store.put('items', { ...current, updatedAt });
               if (article) await store.put('articles', article);
               for (const n of notes) await store.put('annotations', n);
               toast('Item restored.');
@@ -585,54 +634,73 @@ function editTags(item) {
       'Edit tags',
       el('label', { class: 'field' }, [el('span', { text: 'Comma or space separated' }), input]),
       [
-        el('button', {
-          class: 'primary-btn',
-          type: 'button',
-          text: 'Save',
-          onclick: async () => {
-            await store.put('items', {
-              ...item,
-              tags: normalizeTags(input.value),
-              updatedAt: Date.now(),
-            });
-            closeModal();
-            render();
-          },
-        }),
+        el('button', { class: 'primary-btn', type: 'submit', text: 'Save' }),
       ],
     ),
+    {
+      onSubmit: async () => {
+        await store.patchItem(item.id, { tags: normalizeTags(input.value) });
+        closeModal();
+        render();
+      },
+    },
+  );
+}
+/** Send a link that a Shortcut just saved, without holding back the screen. */
+async function syncIntake() {
+  const pending = toast('Saved. Syncing…', { timeout: 30000 });
+  try {
+    await sync.pushIntakeNow();
+    toast('Saved and synced.');
+  } catch (e) {
+    toast(`Saved on this device. ${e.message}`, { timeout: 8000 });
+  } finally {
+    pending.remove();
+  }
+}
+function showStartError(error) {
+  console.error(error);
+  const waiting = new URLSearchParams(location.search).has('add');
+  main.className = 'library-view';
+  main.replaceChildren(
+    el('div', { class: 'empty', role: 'alert' }, [
+      el('h2', { text: 'Cove could not open.' }),
+      el('p', { class: 'lede', text: error?.message || 'The saved data could not be read.' }),
+      waiting ? el('p', { class: 'help', text: 'The new link is not saved yet. Reload to try again.' }) : null,
+      el('button', { class: 'primary-btn', type: 'button', text: 'Reload', onclick: () => location.reload() }),
+    ]),
   );
 }
 async function init() {
   applyFontStep();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   await store.openDB();
-  try {
-    await navigator.storage?.persist?.();
-  } catch {}
+  // Not awaited: some browsers keep this waiting for a permission prompt.
+  navigator.storage?.persist?.().catch(() => {});
   const folders = await store.all('folders'),
     intake = await handleUrlIntake(folders);
+  let send = false;
   if (intake) {
     State.tab = 'inbox';
     if (intake.ok) {
       State.flashId = intake.item.id;
-      toast(intake.duplicate ? 'Already in cove.' : 'Saved to cove.');
+      send = !intake.duplicate && sync.isReady();
+      if (!send) toast(intake.duplicate ? 'Already in cove.' : 'Saved to cove.');
       if (intake.unknownFolder) toast('Folder not found. Saved to Unsorted.');
-      if (!intake.duplicate) await sync.pushIntakeNow();
     } else toast(intake.reason);
   }
   if (localStorage.getItem('cove.autoTidy') === 'on') {
-    const n = await autoTidy(6);
-    if (n) toast(`${n} old item${n === 1 ? '' : 's'} tidied.`);
+    const n = await autoTidy(6).catch(() => 0);
+    if (n) toast(`${n} old article bod${n === 1 ? 'y' : 'ies'} removed. The links were kept.`);
   }
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
-  render();
-  const syncRender = () => { if (State.view === 'library' || State.view === 'settings') render(); };
-  sync.initAutoSync(syncRender);
+  await render();
+  if (send) syncIntake().then(syncRender);
+  else sync.initAutoSync(syncRender);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') { sync.resumeOnForeground(syncRender); void finalizeExternalReadTracking(); }
-    else sync.pushOnBackground();
+    else flushNote().then(() => sync.pushOnBackground());
   });
-  window.addEventListener('pagehide', () => sync.pushOnBackground());
+  window.addEventListener('pagehide', () => { flushNote().then(() => sync.pushOnBackground()); });
   window.addEventListener('pageshow', (e) => {
     if (e.persisted) sync.resumeOnForeground(syncRender);
     void finalizeExternalReadTracking();
@@ -643,4 +711,4 @@ async function init() {
   void finalizeExternalReadTracking();
 }
 document.querySelector('#brandButton').addEventListener('click', () => navigate('library'));
-init();
+init().catch(showStartError);

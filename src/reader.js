@@ -80,9 +80,10 @@ function setMessageHandler(handler) {
   if (handler) window.addEventListener('message', handler);
 }
 
-export async function renderReader(main, item, onBack, onMenu) {
+export async function renderReader(main, item, onBack, onMenu, isCurrent = () => true) {
   stopReaderSession();
   const article = await store.get('articles', item.id);
+  if (!isCurrent()) return;
   if (!article) {
     toast('This saved article is no longer stored. Re-capture it to read again.');
     onBack();
@@ -119,6 +120,7 @@ export async function renderReader(main, item, onBack, onMenu) {
       })
     : article.html;
   let notes = await store.annotationsFor(item.id);
+  if (!isCurrent()) return;
   async function onDeleteAnnotation(id) {
     const removed = notes.find((n) => n.id === id);
     await deleteAnnotation(id);
@@ -193,12 +195,8 @@ export async function renderReader(main, item, onBack, onMenu) {
       clearTimeout(progressTimer);
       progressTimer = setTimeout(
         () =>
-          store.put('items', {
-            ...item,
-            readProgress: p,
-            openedAt: Date.now(),
-            updatedAt: Date.now(),
-          }),
+          // Reading position only; the link may have been edited or deleted since.
+          store.patchItem(item.id, { readProgress: p, openedAt: Date.now() }, { touch: false }).catch(() => {}),
         350,
       );
     } else if (msg.type === 'cove-activity') readingSessions.signal();

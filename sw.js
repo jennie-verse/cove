@@ -1,4 +1,4 @@
-const CACHE = 'cove-v1-2026.11.12-foldable5';
+const CACHE = 'cove-v1-2026.12.23-audit1';
 const CORE = [
   './',
   './index.html',
@@ -33,10 +33,12 @@ const CORE = [
   './src/journal.js',
   './src/activity-session.js',
   './src/external-read.js',
-  // Canonical shared deployment, one level above every app (see
-  // docs/README-KO.md) — outside this SW's own scope, so each entry's
-  // failure is swallowed individually and never blocks install.
-  '../shared/v1/sync.js',
+];
+// Canonical shared deployment, one level above every app (see
+// docs/README-KO.md) — published separately, so a missing entry must not
+// block the install. Cove works without them; only sync and Journal need them.
+const OPTIONAL = [
+  '../shared/v2/sync.js',
   '../shared/v2/journal.js',
 ];
 self.addEventListener('install', (e) =>
@@ -47,20 +49,26 @@ self.addEventListener('install', (e) =>
       // it, a recently-visited asset can still be HTTP-cache-fresh and get
       // copied straight into the new versioned CACHE unchanged, silently
       // defeating a CACHE bump.
-      await Promise.all(CORE.map((u) => fetch(new Request(u, { cache: 'reload' }))
-        .then((r) => (r.ok ? c.put(u, r) : null))
-        .catch(() => {})));
-      self.skipWaiting();
+      const store = async (u) => {
+        const r = await fetch(new Request(u, { cache: 'reload' }));
+        if (!r.ok) throw new Error(`${u}: ${r.status}`);
+        await c.put(u, r);
+      };
+      // A missing file fails the install: the previous version keeps running.
+      await Promise.all(CORE.map(store));
+      await Promise.all(OPTIONAL.map((u) => store(u).catch(() => {})));
+      await self.skipWaiting();
     })(),
   ),
 );
+// Every app of this site shares one origin and one Cache Storage, so only
+// Cove's own older caches may be removed.
 self.addEventListener('activate', (e) =>
   e.waitUntil(
     (async () => {
-      await Promise.all(
-        (await caches.keys()).filter((k) => k !== CACHE).map((k) => caches.delete(k)),
-      );
-      self.clients.claim();
+      const old = (await caches.keys()).filter((k) => k.startsWith('cove-') && k !== CACHE);
+      await Promise.all(old.map((k) => caches.delete(k)));
+      await self.clients.claim();
     })(),
   ),
 );
@@ -68,21 +76,21 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
   const url = new URL(e.request.url);
   if (url.origin !== location.origin) return;
+  const root = new URL('./', location.href).pathname;
+  const isShell = url.pathname === root || url.pathname === `${root}index.html`;
   e.respondWith(
     (async () => {
-      const cached = await caches.match(e.request, {
-        ignoreSearch: url.pathname.endsWith('/') || url.pathname.endsWith('/index.html'),
-      });
+      const c = await caches.open(CACHE);
+      const cached = await c.match(isShell ? './index.html' : e.request);
       if (cached) return cached;
       try {
         const res = await fetch(e.request);
-        if (res.ok) {
-          const c = await caches.open(CACHE);
-          c.put(e.request, res.clone());
-        }
+        // Never an error page, and never an address with a query (?add= links).
+        if (res.ok && !url.search) e.waitUntil(c.put(e.request, res.clone()).catch(() => {}));
         return res;
       } catch {
-        return caches.match('./index.html');
+        // The app shell only stands in for a page, never for a script or a style.
+        return (e.request.mode === 'navigate' && (await c.match('./index.html'))) || Response.error();
       }
     })(),
   );
