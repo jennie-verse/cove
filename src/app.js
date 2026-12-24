@@ -6,6 +6,7 @@ import * as store from './store.js';
 import { el, icon, toast, copyText, openModal, closeModal, modalLayout } from './ui.js';
 import { libraryData, renderCard, counts } from './library.js';
 import { addLink, handleUrlIntake } from './intake.js';
+import { keepNote, dropNote, restoreNote } from './item.js';
 import { folderPicker, manageFolders } from './folders.js';
 import { normalizeTags } from './url.js';
 import { renderReader, stopReaderSession } from './reader.js';
@@ -318,12 +319,15 @@ async function renderDetail(isCurrent) {
       clearTimeout(saveTimer);
       if (flushNote === save) flushNote = async () => {};
       try {
-        if (await store.patchItem(item.id, { note: note.value.slice(0, 2000) })) toast('Note saved.', { timeout: 1300 });
+        const text = note.value.slice(0, 2000);
+        if (await store.patchItem(item.id, { note: text })) toast('Note saved.', { timeout: 1300 });
+        dropNote(text);
       } catch {
         toast('The note could not be saved. Copy it before you leave this page.');
       }
     };
     flushNote = save;
+    keepNote(item.id, note.value.slice(0, 2000));
     saveTimer = setTimeout(save, 500);
   });
   const info = el('section', { class: 'section' }, [
@@ -675,6 +679,7 @@ async function init() {
   applyFontStep();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   await store.openDB();
+  await restoreNote().catch(() => {});
   // Not awaited: some browsers keep this waiting for a permission prompt.
   navigator.storage?.persist?.().catch(() => {});
   const folders = await store.all('folders'),

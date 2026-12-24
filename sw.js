@@ -1,4 +1,4 @@
-const CACHE = 'cove-v1-2026.12.23-audit1';
+const CACHE = 'cove-v1-2026.12.23-audit2';
 const CORE = [
   './',
   './index.html',
